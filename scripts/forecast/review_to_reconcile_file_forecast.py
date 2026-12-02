@@ -74,8 +74,18 @@ TYPE_TRUE_UP = "TRUE_UP"
 TYPE_ARF = "ARF"
 TYPE_AGENCY_CREDIT = "AGENCY_CREDIT"
 TYPE_ADVANCE_EARNED = "ADVANCE_EARNED"
+TYPE_ADVANCE_RECOVERY = "ADVANCE_RECOVERY"
+TYPE_ADVANCE_CONTRA = "ADVANCE_CONTRA"
+TYPE_AGENCY_DEBIT = "AGENCY_DEBIT"
 TYPE_MMP = "MMP"
 DEBIT_TYPES = {"CHARGEBACK", "ADVANCE_RECOVERY", "AGENCY_DEBIT", "MMP"}
+
+
+# How a validated chargeback treats an active advance (PolicyCancellationArfRouting on comm-processing main).
+CANCEL_STANDARD_RECOVERY = "standard_recovery"
+CANCEL_CHARGEBACK_ONLY = "chargeback_only"
+CANCEL_FULL_RECOVERY_AGENCY = "full_recovery_agency"
+CANCEL_FULL_RECOVERY_CARRIER = "full_recovery_carrier"
 
 
 class ForecastError(RuntimeError):
@@ -1135,6 +1145,8 @@ SELECT DISTINCT ON (csr.id)
     csr.is_commission_validated, csr.is_chargeback_validated,
     csr.is_policy_cancellation_validated, csr.is_advance_validated,
     csr.is_true_up_validated, csr.true_up_adjustment, csr.status, csr.match_remarks, csr.error,
+    csr.is_policy_cancelled, csr.commission_chargeback_amount, csr.advance_balance_recovery_amount,
+    cs.accounting_cycle::date AS statement_accounting_cycle,
     cs.name AS source_file_name, cs.batch_id AS source_batch_id,
     cs.updated_at AS statement_updated_at, cs.created_at AS statement_created_at,
     cs.carrier_uuid::text AS carrier_uuid,
@@ -1448,13 +1460,61 @@ WHERE agency_id = %s
   AND user_uuid = %s::uuid
 """
 
-MMP_DEDUCTIONS_SUM_SQL = """
-SELECT COALESCE(SUM(ABS(amount)), 0) AS total
-FROM commission_details
-WHERE agency_id = %s
-  AND entity_uuid = %s::uuid
-  AND commission_type = %s
-  AND transaction_date BETWEEN %s AND %s
+AGENCY_MMP_RULE_SQL = """
+SELECT configurations
+FROM agency_configurations
+WHERE agency_id = %s AND LOWER(name) = 'general'
+"""
+
+# Contribution month of a posted deduction: the statement's accounting cycle, else the posting date.
+MMP_DEDUCTIONS_FROM = """
+FROM commission_details cd
+JOIN commission_statement_records csr
+  ON csr.agency_id = cd.agency_id AND csr.uuid = cd.commission_statement_record_uuid
+JOIN commission_statements cs
+  ON cs.agency_id = cd.agency_id AND cs.uuid = csr.file_uuid
+"""
+
+MMP_DEDUCTION_MONTH = """(
+    CASE
+        WHEN cs.accounting_cycle IS NULL THEN date_trunc('month', cd.transaction_date)::date
+        WHEN %s THEN date_trunc('month', cs.accounting_cycle::date - 6)::date
+        ELSE date_trunc('month', cs.accounting_cycle::date)::date
+    END
+)"""
+
+MMP_DEDUCTIONS_SUM_SQL = f"""
+SELECT COALESCE(SUM(ABS(cd.amount)), 0) AS total
+{MMP_DEDUCTIONS_FROM}
+WHERE cd.agency_id = %s
+  AND cd.entity_uuid = %s::uuid
+  AND cd.commission_type = %s
+  AND cd.deleted_at IS NULL
+  AND {MMP_DEDUCTION_MONTH} = %s
+"""
+
+ACTIVE_ADVANCES_SELECT = """
+SELECT policy_uuid::text AS policy_uuid, uuid::text AS uuid, no_of_months, advance_amount, recovered_amount,
+       process_advance, process_commission, initiated_by, entity_type, entity_uuid::text AS entity_uuid
+FROM policy_advances
+"""
+
+ACTIVE_ADVANCES_SQL = f"""
+{ACTIVE_ADVANCES_SELECT}
+WHERE agency_id = %s AND policy_uuid = %s::uuid AND status = 1
+ORDER BY created_at
+"""
+
+PRELOAD_ACTIVE_ADVANCES_SQL = f"""
+{ACTIVE_ADVANCES_SELECT}
+WHERE agency_id = %s AND policy_uuid::text = ANY(%s) AND status = 1
+ORDER BY created_at
+"""
+
+ADVANCE_LEDGER_AGENTS_SQL = """
+SELECT DISTINCT agent_uuid::text AS agent_uuid
+FROM agent_advance_ledgers
+WHERE agency_id = %s AND policy_uuid = %s::uuid
 """
 
 PRELOAD_CHUNK = 2000
@@ -1536,14 +1596,15 @@ FROM agents
 WHERE agency_id = %s AND user_uuid::text = ANY(%s)
 """
 
-PRELOAD_MMP_DEDUCTIONS_SQL = """
-SELECT entity_uuid::text AS entity_uuid, COALESCE(SUM(ABS(amount)), 0) AS total
-FROM commission_details
-WHERE agency_id = %s
-  AND entity_uuid::text = ANY(%s)
-  AND commission_type = %s
-  AND transaction_date BETWEEN %s AND %s
-GROUP BY entity_uuid
+PRELOAD_MMP_DEDUCTIONS_SQL = f"""
+SELECT cd.entity_uuid::text AS entity_uuid, COALESCE(SUM(ABS(cd.amount)), 0) AS total
+{MMP_DEDUCTIONS_FROM}
+WHERE cd.agency_id = %s
+  AND cd.entity_uuid::text = ANY(%s)
+  AND cd.commission_type = %s
+  AND cd.deleted_at IS NULL
+  AND {MMP_DEDUCTION_MONTH} = %s
+GROUP BY cd.entity_uuid
 """
 
 MATCH_ROW_FIELDS = (
@@ -1651,10 +1712,22 @@ def all_slabs_sort_key(row):
     return (row.get("month_from"), month_to is None, 0 if month_to is None else month_to)
 
 
-def mmp_month_bounds(today):
-    month_start = today.replace(day=1)
-    next_month = (month_start.replace(day=28) + timedelta(days=4)).replace(day=1)
-    return month_start, next_month - timedelta(days=1)
+def mmp_uses_cycle_start(configurations):
+    """Agency setting "MMP Contribution Month Based On". Anything but end of cycle means beginning."""
+    root = json_obj(configurations)
+    value = root.get("MMP Contribution Month Based On") if isinstance(root, dict) else None
+    if isinstance(value, dict):
+        value = value.get("value")
+    return str(value or "").strip().upper().replace(" ", "_") not in (
+        "END_OF_CYCLE",
+        "END_OF_THE_CYCLE",
+        "END",
+    )
+
+
+def mmp_month_start(cycle_end, uses_cycle_start):
+    anchor = cycle_end - timedelta(days=6) if uses_cycle_start else cycle_end
+    return anchor.replace(day=1)
 
 
 def mmp_config_from_row(row):
@@ -1940,6 +2013,7 @@ def agent_matches(record):
 
 
 def split_lines(commission_split):
+    """Every split line. Lines without a valid payee keep their weight but are never paid."""
     payload = json_obj(commission_split)
     if not isinstance(payload, list):
         return []
@@ -1948,34 +2022,65 @@ def split_lines(commission_split):
         if not isinstance(item, dict):
             continue
         entity = str(item.get("entity") or "").strip().lower()
-        if entity not in SPLIT_PARTICIPANTS or not item.get("user_uuid"):
-            continue
         lines.append(
             {
                 "order": int(item.get("order") or 0),
                 "role": item.get("role") or "",
                 "entity": entity,
-                "user_uuid": str(item.get("user_uuid")),
-                "commission_value": money(item.get("commission_value")) or Decimal("0"),
+                "user_uuid": str(item.get("user_uuid") or ""),
+                "commission_value": exact_decimal(item.get("commission_value")) or Decimal("0"),
+                "payable": entity in SPLIT_PARTICIPANTS and bool(item.get("user_uuid")),
             }
         )
     return lines
 
 
+def has_agency_remainder_line(lines):
+    return any(line["order"] == 1 for line in lines)
+
+
 def allocate_pool(lines, pool):
-    others = Decimal("0")
-    built = []
-    order_one = None
-    for line in lines:
-        if line["order"] == 1 and order_one is None:
-            order_one = line
-            continue
-        amount = (pool * line["commission_value"] / Decimal(100)).quantize(MONEY, rounding=ROUND_HALF_UP)
-        others += amount
-        built.append({**line, "amount": amount})
-    if order_one is not None:
-        built.append({**order_one, "amount": (pool - others).quantize(MONEY, rounding=ROUND_HALF_UP)})
-    return built
+    """Weight each line, give order 1 the remainder, and return payable lines in split order."""
+    amounts = [
+        None
+        if line["order"] == 1
+        else (pool * line["commission_value"] / Decimal(100)).quantize(MONEY, rounding=ROUND_HALF_UP)
+        for line in lines
+    ]
+    remainder = (pool - sum((amount for amount in amounts if amount is not None), Decimal("0"))).quantize(
+        MONEY, rounding=ROUND_HALF_UP
+    )
+    return [
+        {**line, "amount": remainder if amount is None else amount}
+        for line, amount in zip(lines, amounts)
+        if line["payable"]
+    ]
+
+
+def find_pay_to_line(lines, pay_to_uuid):
+    """policies.pay_to_agent_user_id on the split: highest order, then the Agent role."""
+    key = canon_id(pay_to_uuid)
+    if not key:
+        return None
+    return max(
+        (line for line in lines if canon_id(line["user_uuid"]) == key),
+        key=lambda line: (line["order"], str(line["role"]).strip().lower() == ROLE_AGENT.lower()),
+        default=None,
+    )
+
+
+def find_agency_line(lines):
+    return next((line for line in lines if line["user_uuid"] and (line["entity"] == ENTITY_AGENCY or line["order"] == 1)), None)
+
+
+def recovery_line_key(line):
+    return canon_id(line["user_uuid"]), str(line.get("role") or "").strip().lower()
+
+
+def advance_outstanding(advance):
+    return (money(advance.get("advance_amount")) or Decimal("0.00")) - (
+        money(advance.get("recovered_amount")) or Decimal("0.00")
+    )
 
 
 def non_prorata_amounts(lines, payout, fee, premium):
@@ -1994,7 +2099,7 @@ def prorata_needed(gross, match, premium):
     if gross is None or fee is None or fee <= 0 or match.get("payout_method") not in (PAYOUT_FIXED, PAYOUT_PERCENT):
         return False
     original = per_member_amount(match, premium)
-    return original is not None and gross != original
+    return original is None or gross != original
 
 
 AUDIT_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
@@ -2077,9 +2182,11 @@ class Forecast:
         self.commission_by_uuid = {}
         self.reattach_by_policy = {}
         self.advance_totals = {}
+        self.policy_advances = {}
         self.mmp_config_by_agent = {}
         self.mmp_db_totals = {}
         self.mmp_bounds = None
+        self.mmp_cycle_start_rule = {}
         self.npn_to_agents = {}
         self.appointment_to_agents = {}
         self.code_to_agents = {}
@@ -2252,6 +2359,10 @@ class Forecast:
             for row in fetch_all(self.conn, PRELOAD_ADVANCE_SQL, (agency_id, chunk)):
                 total = money(row.get("total")) or Decimal("0.00")
                 self.advance_totals[(canon_id(row.get("policy_uuid")), canon_id(row.get("agent_uuid")))] = total
+            for policy_uuid in chunk:
+                self.policy_advances[policy_uuid] = []
+            for row in fetch_all(self.conn, PRELOAD_ACTIVE_ADVANCES_SQL, (agency_id, chunk)):
+                self.policy_advances[canon_id(row.get("policy_uuid"))].append({**row, "active": True})
 
         self.preloaded_npns = set(npns)
         for chunk in in_chunks(npns):
@@ -2273,8 +2384,8 @@ class Forecast:
                     if key in self.preloaded_names:
                         remember_unique(self.name_to_agents, key, row.get("agent_uuid"))
 
-        month_start, month_end = mmp_month_bounds(self.today)
-        self.mmp_bounds = (month_start, month_end)
+        month_start = self.mmp_contribution_month(rows[0])
+        self.mmp_bounds = month_start
         for user_uuid in user_ids:
             self.mmp_config_by_agent[user_uuid] = None
             self.mmp_db_totals[user_uuid] = Decimal("0.00")
@@ -2286,7 +2397,7 @@ class Forecast:
             for row in fetch_all(
                 self.conn,
                 PRELOAD_MMP_DEDUCTIONS_SQL,
-                (agency_id, chunk, TYPE_MMP, month_start, month_end),
+                (agency_id, chunk, TYPE_MMP, self.agency_mmp_uses_cycle_start(agency_id), month_start),
             ):
                 user_uuid = canon_id(row.get("entity_uuid"))
                 if user_uuid:
@@ -3084,7 +3195,14 @@ class Forecast:
         record["chargeback_uuid"] = chosen["uuid"]
         record["chargeback_entity_type"] = "split"
         record["is_chargeback_validated"] = True
-        record["matched_commission"] = chosen
+        if (
+            as_bool(record.get("policy_advance_process_advance"))
+            and as_bool(record.get("is_advance_validated"))
+            and str(record.get("policy_advance_entity_type") or "").strip().lower() == ENTITY_AGENCY
+        ):
+            advance = self.primary_advance(record)
+            if advance is not None:
+                advance["process_commission"] = True
         existing_type = str(record.get("forecast_commission_type") or record.get("commission_type") or "").strip()
         if existing_type and "CHARGEBACK" not in existing_type.upper():
             record["forecast_commission_type"] = f"{existing_type}, CHARGEBACK"
@@ -3415,46 +3533,360 @@ class Forecast:
                 "status": "PROCESSED",
             }
         )
-        commission_validated = as_bool(record.get("is_commission_validated"))
-        chargeback_validated = as_bool(record.get("is_chargeback_validated"))
-        gross = record["gross"]
         try:
-            if not commission_validated and not chargeback_validated:
-                if gross is not None:
-                    self.add_commission(record, event_uuid, record.get("forecast_commission_type") or TYPE_COMMISSION, gross)
-                return
-            advance_amount = money(record.get("policy_advance_amount"))
-            if (
-                as_bool(record.get("policy_advance_process_advance"))
-                and as_bool(record.get("is_advance_validated"))
-                and advance_amount
-                and advance_amount > 0
-            ):
-                self.apply_advance(record, event_uuid, advance_amount)
-                return
-            match = record.get("matched_commission")
-            if match is None and record.get("forecast_policy_commission_uuid"):
-                found = self.split_row(record["agency_id"], record["forecast_policy_commission_uuid"])
-                match = found[0] if found else None
-            if commission_validated and gross is not None and gross > 0 and match is not None:
-                self.apply_commission(record, event_uuid, match, gross, TYPE_COMMISSION)
-            true_up = money(record.get("true_up_adjustment"))
-            if as_bool(record.get("is_true_up_validated")) and true_up and true_up > 0 and match is not None:
-                self.apply_commission(record, event_uuid, match, true_up, TYPE_TRUE_UP)
-            if chargeback_validated and (
-                self.chargeback_has_value(record.get("chargeback_amount")) or (gross is not None and gross < 0)
-            ):
-                chargeback = record.get("chargeback_amount")
-                amount = abs(chargeback) if self.chargeback_has_value(chargeback) else abs(gross or 0)
-                self.apply_chargeback(record, event_uuid, amount)
+            self.process_event(record, event_uuid)
         finally:
             log_row(
                 record,
                 "result=commission_processed event=%s commission_validated=%s chargeback_validated=%s",
                 event_uuid,
-                commission_validated,
-                chargeback_validated,
+                as_bool(record.get("is_commission_validated")),
+                as_bool(record.get("is_chargeback_validated")),
             )
+
+    def process_event(self, record, event_uuid):
+        """Path order of CommissionProcessingService.processCommissionEvent (comm-processing main)."""
+        commission_validated = as_bool(record.get("is_commission_validated"))
+        gross = record["gross"]
+        if not commission_validated and not as_bool(record.get("is_chargeback_validated")):
+            if gross is not None:
+                self.add_commission(record, event_uuid, record.get("forecast_commission_type") or TYPE_COMMISSION, gross)
+            return
+        match = self.find_slab(record, record.get("forecast_policy_commission_uuid"))
+
+        advance = self.apply_advance(record, event_uuid, match)
+        if advance is not None:
+            if not as_bool(advance.get("process_commission")):
+                self.apply_chargeback_and_cancellation(record, event_uuid, match)
+            elif self.event_gates_pass(record):
+                self.recover_after_advance(record, event_uuid, match)
+            return
+
+        recovery = self.evaluate_recovery(record, match)
+        if not self.event_gates_pass(record):
+            log_row(record, "result=event_skipped reason=validated_amount_not_valid")
+            return
+        if recovery is not None and self.cancellation_handling(record) in (None, CANCEL_STANDARD_RECOVERY):
+            pool = gross if commission_validated and gross is not None and gross > 0 else self.chargeback_pool(record)
+            self.run_recovery(record, event_uuid, match, recovery, pool)
+            return
+
+        if commission_validated and gross is not None and gross > 0 and match is not None:
+            self.apply_commission(
+                record, event_uuid, match, gross, match.get("commission_type_text") or TYPE_COMMISSION
+            )
+        true_up = money(record.get("true_up_adjustment"))
+        if as_bool(record.get("is_true_up_validated")) and true_up and true_up > 0 and match is not None:
+            self.apply_commission(record, event_uuid, match, true_up, TYPE_TRUE_UP)
+        self.apply_chargeback_and_cancellation(record, event_uuid, match)
+
+    def event_gates_pass(self, record):
+        """One validated flag with an unusable amount skips the whole event."""
+        gross = record["gross"]
+        if as_bool(record.get("is_commission_validated")) and (gross is None or gross <= 0):
+            return False
+        if as_bool(record.get("is_chargeback_validated")):
+            return self.chargeback_has_value(record.get("chargeback_amount")) or (gross is not None and gross < 0)
+        return True
+
+    def chargeback_pool(self, record):
+        if self.chargeback_has_value(record.get("chargeback_amount")):
+            return abs(record["chargeback_amount"])
+        return abs(record["gross"]) if self.gross_has_value(record["gross"]) else None
+
+    def has_validated_chargeback(self, record):
+        return as_bool(record.get("is_chargeback_validated")) and self.chargeback_has_value(record.get("chargeback_amount"))
+
+    def is_split_chargeback(self, record):
+        return str(record.get("chargeback_entity_type") or "").strip().lower() == "split" and bool(record.get("chargeback_uuid"))
+
+    def find_slab(self, record, slab_uuid):
+        """Slab by uuid: the one already matched, then slabs built in this run, then the database."""
+        key = canon_id(slab_uuid)
+        if not key:
+            return None
+        matched = record.get("matched_commission")
+        for row in ([matched] if matched else []) + self.local_commissions:
+            if canon_id(row.get("uuid")) == key:
+                return row
+        found = self.split_row(record["agency_id"], slab_uuid)
+        return found[0] if found else None
+
+    def active_advances(self, record):
+        """Active policy_advances rows, oldest first. Amounts and flags change as this file is processed."""
+        key = canon_id(record.get("forecast_policy_uuid") or record.get("policy_uuid"))
+        if not key:
+            return []
+        if key not in self.policy_advances:
+            rows = self.select(ACTIVE_ADVANCES_SQL, (record["agency_id"], key)) if self.conn else []
+            self.policy_advances[key] = [{**row, "active": True} for row in rows]
+        return [row for row in self.policy_advances[key] if row["active"]]
+
+    def primary_advance(self, record):
+        return min(
+            self.active_advances(record),
+            key=lambda row: (not as_bool(row.get("process_advance")), not is_subagent_entity(row.get("entity_type"))),
+            default=None,
+        )
+
+    def record_recovered(self, advance, amount):
+        advance["recovered_amount"] = (money(advance.get("recovered_amount")) or Decimal("0.00")) + amount
+
+    def evaluate_recovery(self, record, match):
+        """The advance this event recovers, or None. A fully recovered advance is closed here."""
+        advance = self.primary_advance(record)
+        if advance is None or as_bool(advance.get("process_advance")):
+            return None
+        if advance_outstanding(advance) <= 0:
+            advance["active"] = False
+            return None
+        gross = record["gross"]
+        if self.has_validated_chargeback(record):
+            if not self.is_split_chargeback(record):
+                return None
+        elif not (as_bool(record.get("is_commission_validated")) and gross is not None and gross > 0):
+            return None
+        if advance.get("entity_uuid"):
+            return advance
+        if str(advance.get("entity_type") or "").strip().lower() == ENTITY_AGENCY:
+            return None
+        source = self.find_slab(record, record["chargeback_uuid"]) if self.has_validated_chargeback(record) else match
+        lines = split_lines((source or {}).get("commission_split"))
+        return advance if find_pay_to_line(lines, record.get("pay_to_agent_user_id")) else None
+
+    def recover_after_advance(self, record, event_uuid, match):
+        recovery = self.evaluate_recovery(record, match)
+        if recovery is None:
+            return
+        gross = record["gross"]
+        commission_only = (
+            as_bool(record.get("is_commission_validated"))
+            and gross is not None
+            and gross > 0
+            and not self.has_validated_chargeback(record)
+        )
+        self.run_recovery(record, event_uuid, match, recovery, gross if commission_only else self.chargeback_pool(record))
+
+    def run_recovery(self, record, event_uuid, match, advance, pool):
+        """Pay the pool as commission and use it to pay down the advance."""
+        if pool is None or pool <= 0:
+            return
+        chargeback_slab = None
+        if self.has_validated_chargeback(record) and self.is_split_chargeback(record):
+            chargeback_slab = self.find_slab(record, record["chargeback_uuid"]) or {}
+        if self.recovery_lines(record, match, chargeback_slab, pool) is None:
+            self.add_exception(record, "COMMISSION_MISMATCH", "Commission amount or period not matched")
+            return
+        if str(advance.get("entity_type") or "").strip().lower() == ENTITY_AGENCY:
+            self.recover_agency_advance(record, event_uuid, match, chargeback_slab, advance, pool)
+        else:
+            self.recover_agent_advance(record, event_uuid, match, chargeback_slab, advance, pool)
+
+    def recovery_lines(self, record, match, chargeback_slab, pool):
+        """Split of a recovery pool. None when the split has no order 1 line for the remainder."""
+        if chargeback_slab is not None:
+            lines = split_lines(chargeback_slab.get("commission_split"))
+            return allocate_pool(lines, pool) if has_agency_remainder_line(lines) else None
+        if match is None:
+            return []
+        lines = split_lines(match.get("commission_split"))
+        premium = record.get("premium_amount")
+        payout = match.get("payout_method")
+        fee = money(match.get("fee_amount"))
+        if prorata_needed(pool, match, premium):
+            return allocate_pool(lines, pool) if has_agency_remainder_line(lines) else None
+        if payout == PAYOUT_FIXED:
+            fee = pool
+        elif payout == PAYOUT_PERCENT and premium is not None and premium > 0:
+            fee = (pool * Decimal(100) / premium).quantize(MONEY, rounding=ROUND_HALF_UP)
+        return non_prorata_amounts(lines, payout, fee, premium)
+
+    def recover_agency_advance(self, record, event_uuid, match, chargeback_slab, advance, pool):
+        outstanding = advance_outstanding(advance)
+        recovered = min(outstanding, pool)
+        for amount, header_type, header_amount in (
+            (recovered, TYPE_AGENCY_DEBIT, -recovered),
+            (pool - recovered, TYPE_COMMISSION, pool - recovered),
+        ):
+            if amount <= 0:
+                continue
+            lines = self.recovery_lines(record, match, chargeback_slab, amount) or []
+            commission_uuid = self.add_commission(record, event_uuid, header_type, header_amount)
+            for line in lines:
+                self.post_commission_line(record, commission_uuid, TYPE_COMMISSION, line)
+        self.record_recovered(advance, recovered)
+        if outstanding <= recovered:
+            advance["active"] = False
+
+    def advance_ledger_agents(self, record):
+        """Agents with any advance ledger row on the policy, stored or from this run."""
+        policy_key = canon_id(record.get("forecast_policy_uuid") or record.get("policy_uuid"))
+        if policy_key in self.preloaded_policy_ids and record["agency_id"] == self.preloaded_agency_id:
+            agents = [agent for policy, agent in self.advance_totals if policy == policy_key]
+        elif self.conn:
+            rows = self.select(ADVANCE_LEDGER_AGENTS_SQL, (record["agency_id"], policy_key))
+            agents = [canon_id(row.get("agent_uuid")) for row in rows]
+        else:
+            agents = []
+        agents.extend(
+            canon_id(row.get("agent_uuid")) for row in self.advance_ledgers if canon_id(row.get("policy_uuid")) == policy_key
+        )
+        return list(dict.fromkeys(agents))
+
+    def recover_agent_advance(self, record, event_uuid, match, chargeback_slab, advance, pool):
+        lines = self.recovery_lines(record, match, chargeback_slab, pool)
+        commission_uuid = self.add_commission(record, event_uuid, TYPE_COMMISSION, pool)
+        pay_to = record.get("pay_to_agent_user_id")
+        pay_to_line = find_pay_to_line(split_lines((match or {}).get("commission_split")), pay_to) or find_pay_to_line(
+            split_lines((chargeback_slab or {}).get("commission_split")), pay_to
+        )
+        writing_agent = canon_id((pay_to_line or {}).get("user_uuid")) or canon_id(advance.get("entity_uuid"))
+        others = [agent for agent in self.advance_ledger_agents(record) if agent != writing_agent]
+        multi_party = (
+            is_subagent_entity(advance.get("entity_type"))
+            or bool(others)
+            or is_subagent_entity((pay_to_line or {}).get("entity"))
+        )
+        policy_uuid = record.get("forecast_policy_uuid") or record.get("policy_uuid")
+
+        recovering = []
+        if multi_party:
+            agents = dict.fromkeys([writing_agent, canon_id(advance.get("entity_uuid")), *others])
+            for agent in filter(None, agents):
+                if self.get_agent_advance_outstanding(record["agency_id"], policy_uuid, agent) <= 0:
+                    continue
+                eligible = [
+                    line
+                    for line in lines
+                    if canon_id(line["user_uuid"]) == agent and is_advance_eligible_agent_role(line["role"])
+                ]
+                eligible.sort(key=lambda line: str(line["role"]).strip().lower() != ROLE_AGENT.lower())
+                recovering.extend(eligible[:1])
+        elif pay_to_line is not None:
+            user, role = recovery_line_key(pay_to_line)
+            recovering = [line for line in lines if canon_id(line["user_uuid"]) == user and (not role or recovery_line_key(line)[1] == role)][:1]
+
+        recovering_keys = {recovery_line_key(line) for line in recovering}
+        for line in lines:
+            if recovery_line_key(line) not in recovering_keys:
+                self.post_commission_line(record, commission_uuid, TYPE_COMMISSION, line)
+        for line in recovering:
+            person_advance = advance
+            outstanding = advance_outstanding(advance)
+            if multi_party:
+                outstanding = self.get_agent_advance_outstanding(record["agency_id"], policy_uuid, line["user_uuid"])
+                person_advance = next(
+                    (
+                        row
+                        for row in self.active_advances(record)
+                        if canon_id(row.get("entity_uuid")) == canon_id(line["user_uuid"])
+                    ),
+                    advance,
+                )
+            recovered, commission = self.calculate_agent_recovery_split(outstanding, line["amount"])
+            self.persist_recovery_entry(record, commission_uuid, line, recovered, person_advance)
+            if commission > 0:
+                self.post_commission_line(record, commission_uuid, TYPE_COMMISSION, {**line, "amount": commission})
+            if outstanding <= recovered:
+                person_advance["active"] = False
+
+    def post_commission_line(self, record, commission_uuid, commission_type, line):
+        self.persist_entry(record, commission_uuid, commission_type, line)
+        self.apply_mmp_contribution(record, commission_uuid, line, commission_type)
+
+    def cancellation_handling(self, record):
+        """PolicyCancellationArfRouting: how a validated chargeback treats an active advance."""
+        advance = self.primary_advance(record)
+        if advance is None or as_bool(advance.get("process_advance")) or not as_bool(record.get("is_chargeback_validated")):
+            return None
+        carrier = str(advance.get("initiated_by") or "").lower() == "carrier"
+        agency = str(advance.get("initiated_by") or "").lower() == "agency"
+        if not as_bool(record.get("is_policy_cancellation_validated")):
+            return CANCEL_STANDARD_RECOVERY if carrier else CANCEL_CHARGEBACK_ONLY
+        if not as_bool(record.get("is_policy_cancelled")) or not (carrier or agency):
+            return CANCEL_CHARGEBACK_ONLY
+        return CANCEL_FULL_RECOVERY_CARRIER if carrier else CANCEL_FULL_RECOVERY_AGENCY
+
+    def apply_chargeback_and_cancellation(self, record, event_uuid, match):
+        handling = self.cancellation_handling(record)
+        gross = record["gross"]
+        if as_bool(record.get("is_chargeback_validated")) and (
+            self.chargeback_has_value(record.get("chargeback_amount")) or (gross is not None and gross < 0)
+        ):
+            amount = self.chargeback_pool(record)
+            if handling == CANCEL_FULL_RECOVERY_CARRIER:
+                amount = money(record.get("commission_chargeback_amount"))
+            if amount is not None and amount > 0:
+                self.apply_chargeback(record, event_uuid, amount)
+        if handling in (CANCEL_FULL_RECOVERY_AGENCY, CANCEL_FULL_RECOVERY_CARRIER):
+            self.recover_cancelled_policy(record, event_uuid, match)
+
+    def recover_cancelled_policy(self, record, event_uuid, match):
+        """Close every active advance on a cancelled policy, plus the carrier's excess as an agency debit."""
+        carrier = str(self.primary_advance(record).get("initiated_by") or "").lower() == "carrier"
+        policy_lines = split_lines((match or {}).get("commission_split"))
+        chargeback_slab = self.find_slab(record, record["chargeback_uuid"]) if self.is_split_chargeback(record) else None
+        chargeback_lines = split_lines((chargeback_slab or {}).get("commission_split"))
+        pay_to = record.get("pay_to_agent_user_id")
+        pay_to_line = find_pay_to_line(policy_lines, pay_to) or find_pay_to_line(chargeback_lines, pay_to)
+        total_outstanding = Decimal("0.00")
+        for advance in self.active_advances(record):
+            outstanding = advance_outstanding(advance)
+            if str(advance.get("entity_type") or "").strip().lower() == ENTITY_AGENCY:
+                if not advance.get("entity_uuid"):
+                    continue
+                if outstanding > 0:
+                    self.post_agency_debit(
+                        record, event_uuid, outstanding, {"entity": ENTITY_AGENCY, "user_uuid": advance["entity_uuid"], "role": ROLE_AGENCY}
+                    )
+                    self.record_recovered(advance, outstanding)
+                advance["active"] = False
+                continue
+            if pay_to_line is None:
+                continue
+            total_outstanding += outstanding
+            if outstanding > 0:
+                debtor = {
+                    "entity": ENTITY_AGENT,
+                    "user_uuid": advance.get("entity_uuid") or pay_to_line["user_uuid"],
+                    "role": ROLE_AGENT,
+                }
+                if canon_id(debtor["user_uuid"]) == canon_id(pay_to_line["user_uuid"]):
+                    debtor["entity"] = pay_to_line["entity"] or ENTITY_AGENT
+                    debtor["role"] = pay_to_line["role"] or ROLE_AGENT
+                commission_uuid = self.add_commission(record, event_uuid, TYPE_ADVANCE_RECOVERY, -outstanding)
+                self.add_advance_ledger(record, debtor["user_uuid"], -outstanding, advance)
+                self.persist_entry(record, commission_uuid, TYPE_ADVANCE_RECOVERY, {**debtor, "amount": -outstanding})
+                # Ledger-only credit, so the recovery debit does not count twice against the original advance.
+                self.add_ledger_line(record, debtor["user_uuid"], TYPE_ADVANCE_CONTRA, outstanding, advance["uuid"], True)
+            advance["active"] = False
+        recovery_amount = money(record.get("advance_balance_recovery_amount"))
+        if carrier and recovery_amount is not None and recovery_amount > total_outstanding:
+            agency_line = find_agency_line(policy_lines) or find_agency_line(chargeback_lines)
+            if agency_line is not None:
+                self.post_agency_debit(record, event_uuid, recovery_amount - total_outstanding, agency_line)
+
+    def post_agency_debit(self, record, event_uuid, amount, line):
+        commission_uuid = self.add_commission(record, event_uuid, TYPE_AGENCY_DEBIT, -amount)
+        self.persist_entry(record, commission_uuid, TYPE_AGENCY_DEBIT, {**line, "entity": line["entity"] or ENTITY_AGENCY, "amount": -amount})
+
+    def add_advance_ledger(self, record, agent_uuid, amount, advance):
+        self.advance_ledgers.append(
+            {
+                "uuid": new_id(),
+                "agency_id": record["agency_id"],
+                "policy_uuid": record.get("forecast_policy_uuid") or record.get("policy_uuid"),
+                "agent_uuid": agent_uuid,
+                "entity_uuid": agent_uuid,
+                "amount": amount,
+                "transaction_id": self.next_tx("ADV"),
+                "commission_statement_record_uuid": record.get("uuid"),
+                "statement_uuid": record.get("uuid"),
+                "policy_advance_uuid": advance.get("uuid"),
+            }
+        )
+        if amount < 0:
+            self.record_recovered(advance, -amount)
 
     def resolve_reporting_manager_advance(self, record, agent_uuid):
         """Return (manager_uuid, eligible) for sub-agent ARF dual posting (comm-processing main)."""
@@ -3499,123 +3931,91 @@ class Forecast:
                 continue
             if str(line.get("entity") or "").strip().lower() == ENTITY_AGENCY:
                 continue
+            if line["commission_value"] <= 0:
+                continue
             return line
         return None
 
-    def apply_advance(self, record, event_uuid, amount):
-        entity_type = str(record.get("policy_advance_entity_type") or ENTITY_AGENT).strip().lower()
-        entity_uuid = record.get("policy_advance_entity_uuid") or record.get("pay_to_agent_user_id")
-        if not entity_uuid:
-            self.add_exception(record, "ADVANCE", "Advance is marked for processing but the payee is missing")
-            return
+    def apply_advance(self, record, event_uuid, match):
+        """Pay the advance. Returns its policy_advances row, or None when the normal paths should run."""
+        advance = self.primary_advance(record)
+        if advance is None or not as_bool(advance.get("process_advance")) or not as_bool(record.get("is_advance_validated")):
+            return None
+        amount = money(advance.get("advance_amount")) or Decimal("0.00")
+        if amount <= 0:
+            return None
+        entity_type = str(advance.get("entity_type") or ENTITY_AGENT).strip().lower()
         if entity_type == ENTITY_AGENCY:
+            if not advance.get("entity_uuid"):
+                return None
             commission_uuid = self.add_commission(record, event_uuid, TYPE_AGENCY_CREDIT, amount)
             self.persist_entry(
                 record,
                 commission_uuid,
                 TYPE_AGENCY_CREDIT,
-                {"entity": ENTITY_AGENCY, "user_uuid": entity_uuid, "role": ROLE_AGENCY, "amount": amount},
+                {"entity": ENTITY_AGENCY, "user_uuid": advance["entity_uuid"], "role": ROLE_AGENCY, "amount": amount},
             )
-            return
+            advance["process_advance"] = False
+            return advance
+        if entity_type not in (ENTITY_AGENT, ENTITY_SUBAGENT):
+            return None
 
-        is_subagent = is_subagent_entity(entity_type)
-        match = record.get("matched_commission")
-        lines = split_lines(match.get("commission_split")) if match else []
-        pay_to_line = None
-        for line in lines:
-            if canon_id(line.get("user_uuid")) == canon_id(entity_uuid):
-                if is_advance_eligible_agent_role(line.get("role")):
-                    pay_to_line = line
-                    break
-        if pay_to_line is None and lines:
-            for line in lines:
-                if canon_id(line.get("user_uuid")) == canon_id(entity_uuid):
-                    pay_to_line = line
-                    break
-        if pay_to_line and is_subagent_entity(pay_to_line.get("entity")):
-            is_subagent = True
+        lines = split_lines((match or {}).get("commission_split"))
+        pay_to_line = find_pay_to_line(lines, record.get("pay_to_agent_user_id"))
+        if pay_to_line is None:
+            log_row(record, "advance_skipped reason=pay_to_agent_not_on_split")
+            return None
+        agent_uuid = pay_to_line["user_uuid"]
+        is_subagent = is_subagent_entity(pay_to_line["entity"]) or entity_type == ENTITY_SUBAGENT
 
-        reporting_manager_uuid = None
-        reporting_manager_advance = Decimal("0.00")
+        manager_uuid = None
+        manager_amount = Decimal("0.00")
+        months = int(advance.get("no_of_months") or 0)
         if is_subagent:
-            manager_uuid, manager_eligible = self.resolve_reporting_manager_advance(record, entity_uuid)
+            manager_uuid, manager_eligible = self.resolve_reporting_manager_advance(record, agent_uuid)
             if not manager_uuid or not manager_eligible:
-                self.add_exception(
-                    record,
-                    "ADVANCE",
-                    "Sub-agent advance skipped: reporting manager missing or not eligible for carrier advance",
-                )
-                return
-            reporting_manager_uuid = manager_uuid
+                log_row(record, "advance_skipped reason=reporting_manager_missing_or_not_eligible")
+                return None
             manager_line = self.find_agent_role_split_line(lines, manager_uuid)
-            months = record.get("policy_advance_no_of_months")
-            try:
-                months = int(months) if months is not None else 0
-            except (TypeError, ValueError):
-                months = 0
             if manager_line is not None and months > 0:
                 monthly = self.reporting_manager_monthly_advance(
-                    match or {},
-                    record.get("premium_amount"),
-                    manager_line.get("commission_value"),
+                    match, record.get("premium_amount"), manager_line["commission_value"]
                 )
-                if monthly is not None and monthly > 0:
-                    reporting_manager_advance = (monthly * Decimal(months)).quantize(
-                        MONEY, rounding=ROUND_HALF_UP
-                    )
+                manager_amount = (monthly or Decimal("0.00")) * months
 
-        posted_entity = ENTITY_SUBAGENT if is_subagent else ENTITY_AGENT
-        posted_role = (pay_to_line or {}).get("role") or (ROLE_SUB_AGENT if is_subagent else ROLE_AGENT)
-        header_amount = amount + reporting_manager_advance
-        commission_uuid = self.add_commission(record, event_uuid, TYPE_ARF, header_amount)
+        advance.update(
+            process_advance=False,
+            entity_type=ENTITY_SUBAGENT if is_subagent else ENTITY_AGENT,
+            entity_uuid=agent_uuid,
+        )
+        commission_uuid = self.add_commission(record, event_uuid, TYPE_ARF, amount + manager_amount)
+        self.add_advance_ledger(record, agent_uuid, amount, advance)
         self.persist_entry(
             record,
             commission_uuid,
             TYPE_ARF,
-            {
-                "entity": posted_entity,
-                "user_uuid": entity_uuid,
-                "role": posted_role,
-                "amount": amount,
-            },
+            {"entity": advance["entity_type"], "user_uuid": agent_uuid, "role": pay_to_line["role"], "amount": amount},
             ledger=False,
         )
-        self.advance_ledgers.append(
-            {
+        if manager_amount > 0:
+            manager_advance = {
+                **advance,
                 "uuid": new_id(),
-                "agency_id": record["agency_id"],
-                "policy_uuid": record.get("forecast_policy_uuid"),
-                "entity_uuid": entity_uuid,
-                "agent_uuid": entity_uuid,
-                "amount": amount,
-                "transaction_id": self.next_tx("ADV"),
-                "policy_advance_uuid": record.get("policy_advance_uuid"),
+                "entity_type": ENTITY_AGENT,
+                "entity_uuid": manager_uuid,
+                "advance_amount": manager_amount,
+                "recovered_amount": Decimal("0.00"),
             }
-        )
-        if reporting_manager_uuid and reporting_manager_advance > 0:
+            self.policy_advances[canon_id(record["forecast_policy_uuid"])].append(manager_advance)
+            self.add_advance_ledger(record, manager_uuid, manager_amount, manager_advance)
             self.persist_entry(
                 record,
                 commission_uuid,
                 TYPE_ARF,
-                {
-                    "entity": ENTITY_AGENT,
-                    "user_uuid": reporting_manager_uuid,
-                    "role": ROLE_AGENT,
-                    "amount": reporting_manager_advance,
-                },
+                {"entity": ENTITY_AGENT, "user_uuid": manager_uuid, "role": ROLE_AGENT, "amount": manager_amount},
                 ledger=False,
             )
-            self.advance_ledgers.append(
-                {
-                    "uuid": new_id(),
-                    "agency_id": record["agency_id"],
-                    "policy_uuid": record.get("forecast_policy_uuid"),
-                    "entity_uuid": reporting_manager_uuid,
-                    "agent_uuid": reporting_manager_uuid,
-                    "amount": reporting_manager_advance,
-                    "transaction_id": self.next_tx("ADV"),
-                }
-            )
+        return advance
 
     def get_agent_advance_outstanding(self, agency_id, policy_uuid, agent_uuid):
         if not agency_id or not policy_uuid or not agent_uuid:
@@ -3683,34 +4083,12 @@ class Forecast:
         commission_amount = normalized_split - recovery_amount
         return recovery_amount, commission_amount
 
-    def persist_recovery_entry(self, record, commission_uuid, line, recovery_amount):
+    def persist_recovery_entry(self, record, commission_uuid, line, recovery_amount, advance):
         if recovery_amount <= Decimal("0.00"):
             return
-
-        agency_id = record["agency_id"]
         policy_uuid = record.get("forecast_policy_uuid") or record.get("policy_uuid")
-        agent_uuid = line.get("user_uuid")
-        statement_uuid = record.get("uuid")
-        policy_advance_uuid = record.get("policy_advance_uuid")
-
-        if not self.has_recovery_ledger(agency_id, policy_uuid, agent_uuid, statement_uuid):
-            self.advance_ledgers.append(
-                {
-                    "uuid": new_id(),
-                    "agency_id": agency_id,
-                    "policy_uuid": policy_uuid,
-                    "agent_uuid": agent_uuid,
-                    "entity_uuid": agent_uuid,
-                    "amount": -recovery_amount,
-                    "transaction_id": self.next_tx("ADV"),
-                    "commission_statement_record_uuid": statement_uuid,
-                    "statement_uuid": statement_uuid,
-                    "policy_advance_uuid": policy_advance_uuid,
-                }
-            )
-            if record.get("policy_advance_recovered_amount") is not None:
-                curr_recovered = money(record.get("policy_advance_recovered_amount")) or Decimal("0.00")
-                record["policy_advance_recovered_amount"] = curr_recovered + recovery_amount
+        if not self.has_recovery_ledger(record["agency_id"], policy_uuid, line["user_uuid"], record.get("uuid")):
+            self.add_advance_ledger(record, line["user_uuid"], -recovery_amount, advance)
 
         recovery_line = dict(line)
         recovery_line["amount"] = recovery_amount
@@ -3741,14 +4119,25 @@ class Forecast:
                 pass
         return None
 
-    def sum_marketing_contribution_deductions(self, agency_id, agent_uuid, month_start, month_end):
+    def agency_mmp_uses_cycle_start(self, agency_id):
+        if agency_id not in self.mmp_cycle_start_rule:
+            rows = self.select(AGENCY_MMP_RULE_SQL, (agency_id,)) if self.conn else []
+            self.mmp_cycle_start_rule[agency_id] = mmp_uses_cycle_start(rows[0].get("configurations") if rows else None)
+        return self.mmp_cycle_start_rule[agency_id]
+
+    def mmp_contribution_month(self, record):
+        """Month the MMP cap applies to: from the statement's accounting cycle, not the run date."""
+        cycle_end = calendar_day(record.get("statement_accounting_cycle")) or self.today
+        return mmp_month_start(cycle_end, self.agency_mmp_uses_cycle_start(record["agency_id"]))
+
+    def sum_marketing_contribution_deductions(self, agency_id, agent_uuid, month_start):
         if not agency_id or not agent_uuid:
             return Decimal("0.00")
         key = canon_id(agent_uuid)
         db_total = Decimal("0.00")
         use_preload = (
             agency_id == self.preloaded_agency_id
-            and self.mmp_bounds == (month_start, month_end)
+            and self.mmp_bounds == month_start
             and key in self.mmp_db_totals
         )
         if use_preload:
@@ -3757,11 +4146,11 @@ class Forecast:
             try:
                 rows = self.select(
                     MMP_DEDUCTIONS_SUM_SQL,
-                    (agency_id, key, TYPE_MMP, month_start, month_end),
+                    (agency_id, key, TYPE_MMP, self.agency_mmp_uses_cycle_start(agency_id), month_start),
                 )
                 if rows and rows[0].get("total") is not None:
                     db_total = money(rows[0]["total"]) or Decimal("0.00")
-                if agency_id == self.preloaded_agency_id and self.mmp_bounds == (month_start, month_end):
+                if agency_id == self.preloaded_agency_id and self.mmp_bounds == month_start:
                     self.mmp_db_totals[key] = db_total
             except Exception:
                 pass
@@ -3845,13 +4234,8 @@ class Forecast:
         if not agent_info or not agent_info.get("marketing_contribution"):
             return
 
-        now = getattr(self, "today", date.today())
-        month_start = now.replace(day=1)
-        next_month = (month_start.replace(day=28) + timedelta(days=4)).replace(day=1)
-        month_end = next_month - timedelta(days=1)
-
         summed_deductions = self.sum_marketing_contribution_deductions(
-            agency_id, agent_uuid, month_start, month_end
+            agency_id, agent_uuid, self.mmp_contribution_month(record)
         )
 
         deduction_amount = self.evaluate_marketing_contribution(
@@ -3877,7 +4261,7 @@ class Forecast:
         if commission_type == TYPE_TRUE_UP:
             allocated, header = allocate_pool(lines, gross), gross
         elif prorata_needed(gross, match, record["premium_amount"]):
-            if not any(line["order"] == 1 for line in lines):
+            if not has_agency_remainder_line(lines):
                 self.add_exception(record, "COMMISSION_MISMATCH", "Commission amount or period not matched")
                 return
             allocated, header = allocate_pool(lines, gross), gross
@@ -3891,55 +4275,33 @@ class Forecast:
             header = per_member_amount(match, record["premium_amount"]) or gross
         commission_uuid = self.add_commission(record, event_uuid, commission_type, header)
         for line in allocated:
-            agent_uuid = line.get("user_uuid")
-            policy_uuid = record.get("forecast_policy_uuid") or record.get("policy_uuid")
-            split_amount = money(line.get("amount")) or Decimal("0.00")
-            outstanding = Decimal("0.00")
-            # Sales Leader never feeds ARF recovery — posts as normal COMMISSION (comm-processing main).
-            may_recover = is_advance_eligible_agent_role(line.get("role"))
-            if may_recover and split_amount > Decimal("0.00") and agent_uuid and policy_uuid:
-                outstanding = self.get_agent_advance_outstanding(record["agency_id"], policy_uuid, agent_uuid)
-
-            if may_recover and outstanding > Decimal("0.00"):
-                recovery_amount, commission_amount = self.calculate_agent_recovery_split(outstanding, split_amount)
-                if recovery_amount > Decimal("0.00"):
-                    self.persist_recovery_entry(record, commission_uuid, line, recovery_amount)
-                if commission_amount > Decimal("0.00"):
-                    comm_line = dict(line)
-                    comm_line["amount"] = commission_amount
-                    self.persist_entry(record, commission_uuid, commission_type, comm_line)
-                    self.apply_mmp_contribution(record, commission_uuid, comm_line, commission_type)
-            else:
-                self.persist_entry(record, commission_uuid, commission_type, line)
-                self.apply_mmp_contribution(record, commission_uuid, line, commission_type)
+            self.post_commission_line(record, commission_uuid, commission_type, line)
 
     def apply_chargeback(self, record, event_uuid, amount):
         entity_type = str(record.get("chargeback_entity_type") or "").strip().lower()
-        negative = amount.copy_abs() * Decimal("-1")
-        if entity_type == "split" and record.get("chargeback_uuid"):
-            found = self.split_row(record["agency_id"], record["chargeback_uuid"])
-            if not found:
-                return
-            lines = split_lines(found[0].get("commission_split"))
-            if not any(line["order"] == 1 for line in lines):
-                return
-            allocated = allocate_pool(lines, negative)
-            commission_uuid = self.add_commission(record, event_uuid, TYPE_CHARGEBACK, negative)
-            for line in allocated:
-                self.persist_entry(record, commission_uuid, TYPE_CHARGEBACK, line)
+        if not record.get("chargeback_uuid") or entity_type not in {*SPLIT_PARTICIPANTS, "split"}:
             return
-        if not record.get("chargeback_uuid"):
-            return
-        mapped = entity_type if entity_type in SPLIT_PARTICIPANTS else ENTITY_AGENT
+        negative = -abs(amount)
         commission_uuid = self.add_commission(record, event_uuid, TYPE_CHARGEBACK, negative)
-        self.persist_entry(
-            record,
-            commission_uuid,
-            TYPE_CHARGEBACK,
-            {"entity": mapped, "user_uuid": record["chargeback_uuid"], "role": mapped, "amount": negative},
-        )
+        if entity_type != "split":
+            line = {"entity": entity_type, "user_uuid": record["chargeback_uuid"], "role": entity_type.capitalize()}
+            self.persist_entry(record, commission_uuid, TYPE_CHARGEBACK, {**line, "amount": negative})
+            return
+        slab = self.find_slab(record, record["chargeback_uuid"]) or {}
+        lines = split_lines(slab.get("commission_split"))
+        if (money(slab.get("fee_amount")) or Decimal("0.00")) <= 0 or not has_agency_remainder_line(lines):
+            return
+        for line in allocate_pool(lines, negative):
+            self.persist_entry(record, commission_uuid, TYPE_CHARGEBACK, line)
 
     def add_commission(self, record, event_uuid, commission_type, amount):
+        # commissions is unique on (event, type): a second post replaces the amount and keeps the header.
+        for row in reversed(self.commissions):
+            if row["policy_commission_event_uuid"] != event_uuid:
+                break
+            if row["commission_type"] == commission_type:
+                row["amount"] = money(amount)
+                return row["uuid"]
         commission_uuid = new_id()
         self.commissions.append(
             {
@@ -3992,20 +4354,25 @@ class Forecast:
             }
         if zero or not ledger:
             return
+        self.add_ledger_line(
+            record, line["user_uuid"], commission_type, abs(amount), detail_uuid, commission_type.upper() not in DEBIT_TYPES
+        )
+
+    def add_ledger_line(self, record, entity_uuid, transaction_type, amount, transaction_entity_uuid, credit):
         self.ledger_details.append(
             {
                 "uuid": new_id(),
                 "agency_id": record["agency_id"],
-                "account_ledger_uuid": self.ledgers[key]["uuid"],
+                "account_ledger_uuid": self.ledgers[f"{record['agency_id']}:{entity_uuid}"]["uuid"],
                 "policy_uuid": record.get("forecast_policy_uuid"),
-                "amount": abs(amount),
+                "amount": amount,
                 "transaction_date": self.today,
-                "transaction_type": commission_type,
-                "credit": commission_type.upper() not in DEBIT_TYPES,
-                "transaction_entity_uuid": detail_uuid,
+                "transaction_type": transaction_type,
+                "credit": credit,
+                "transaction_entity_uuid": transaction_entity_uuid,
                 "description": f"Earnings for policy {record.get('policy_number')}",
                 "deleted_at": None,
-                "entity_uuid": line["user_uuid"],
+                "entity_uuid": entity_uuid,
             }
         )
 

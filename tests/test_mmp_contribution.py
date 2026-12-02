@@ -43,6 +43,9 @@ class TestMmpContribution(unittest.TestCase):
         self.fc.mmp_config_by_agent = {}
         self.fc.mmp_db_totals = {}
         self.fc.mmp_bounds = None
+        self.fc.mmp_cycle_start_rule = {}
+        self.fc.policy_advances = {}
+        self.fc.local_commissions = []
 
     def _sample_record(self, agency_id=100, policy_uuid="pol-1", statement_uuid="rec-1", **kwargs):
         record = {
@@ -52,6 +55,7 @@ class TestMmpContribution(unittest.TestCase):
             "policy_uuid": policy_uuid,
             "policy_number": "POL-100",
             "policy_advance_uuid": "pa-1",
+            "pay_to_agent_user_id": "agent-1",
             "premium_amount": Decimal("1000.00"),
             "policy_status_id": 0,
         }
@@ -87,6 +91,17 @@ class TestMmpContribution(unittest.TestCase):
             "marketing_contribution_amount": cap_amount,
             "marketing_contribution_percentage": percentage,
         }
+
+    def _process(self, record, match, gross):
+        """Run the event the way commission processing does: recovery needs an active policy_advances row."""
+        match["uuid"] = "slab-1"
+        record.update(
+            gross=gross,
+            is_commission_validated=True,
+            forecast_policy_commission_uuid="slab-1",
+            matched_commission=match,
+        )
+        self.fc.process_event(record, "event-1")
 
     # 1. Agent is ineligible for MMP (marketing_contribution is False)
     def test_agent_ineligible_when_flag_false(self):
@@ -239,13 +254,25 @@ class TestMmpContribution(unittest.TestCase):
             "amount": Decimal("300.00"),
             "transaction_id": "ADV-1",
         })
+        self.fc.policy_advances["pol-1"] = [
+            {
+                "uuid": "pa-1",
+                "active": True,
+                "advance_amount": Decimal("300.00"),
+                "recovered_amount": Decimal("0.00"),
+                "process_advance": False,
+                "initiated_by": "carrier",
+                "entity_type": "agent",
+                "entity_uuid": "agent-1",
+            }
+        ]
         self._set_agent_mmp_config(percentage=Decimal("50.00"), cap_amount=Decimal("500.00"))
 
         record = self._sample_record()
         match = self._sample_single_split_match()
         gross = Decimal("500.00")
 
-        self.fc.apply_commission(record, "event-1", match, gross, forecast.TYPE_COMMISSION)
+        self._process(record, match, gross)
 
         adv_detail = [d for d in self.fc.details if d["commission_type"] == forecast.TYPE_ADVANCE_EARNED][0]
         self.assertEqual(adv_detail["amount"], Decimal("300.00"))
@@ -271,7 +298,7 @@ class TestMmpContribution(unittest.TestCase):
         self._set_agent_mmp_config(cap_amount=Decimal("500.00"), percentage=None)
 
         deductions = self.fc.sum_marketing_contribution_deductions(
-            100, "agent-1", date(2026, 10, 1), date(2026, 10, 31)
+            100, "agent-1", date(2026, 10, 1)
         )
         self.assertEqual(deductions, Decimal("0.00"))
 

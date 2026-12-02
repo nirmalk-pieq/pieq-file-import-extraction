@@ -42,6 +42,9 @@ class TestAdvanceRecovery(unittest.TestCase):
         self.fc.mmp_config_by_agent = {}
         self.fc.mmp_db_totals = {}
         self.fc.mmp_bounds = None
+        self.fc.mmp_cycle_start_rule = {}
+        self.fc.policy_advances = {}
+        self.fc.local_commissions = []
         self.fc.agent_mmp_configs = {}
 
     def _sample_record(self, agency_id=100, policy_uuid="pol-1", statement_uuid="rec-1", **kwargs):
@@ -52,6 +55,7 @@ class TestAdvanceRecovery(unittest.TestCase):
             "policy_uuid": policy_uuid,
             "policy_number": "POL-100",
             "policy_advance_uuid": "pa-1",
+            "pay_to_agent_user_id": "agent-1",
             "premium_amount": Decimal("1000.00"),
             "policy_status_id": 0,
         }
@@ -85,6 +89,29 @@ class TestAdvanceRecovery(unittest.TestCase):
                 "transaction_id": self.fc.next_tx("ADV"),
             }
         )
+        self.fc.policy_advances["pol-1"] = [
+            {
+                "uuid": "pa-1",
+                "active": True,
+                "advance_amount": amount,
+                "recovered_amount": Decimal("0.00"),
+                "process_advance": False,
+                "initiated_by": "carrier",
+                "entity_type": "agent",
+                "entity_uuid": agent_uuid,
+            }
+        ]
+
+    def _process(self, record, match, gross):
+        """Run the event the way commission processing does: recovery needs an active policy_advances row."""
+        match["uuid"] = "slab-1"
+        record.update(
+            gross=gross,
+            is_commission_validated=True,
+            forecast_policy_commission_uuid="slab-1",
+            matched_commission=match,
+        )
+        self.fc.process_event(record, "event-1")
 
     # 1. Partial recovery: Outstanding advance is less than the eligible split.
     def test_partial_recovery(self):
@@ -95,7 +122,7 @@ class TestAdvanceRecovery(unittest.TestCase):
         match = self._sample_single_split_match(percent=100)
         gross = Decimal("500.00")
 
-        self.fc.apply_commission(record, "event-1", match, gross, forecast.TYPE_COMMISSION)
+        self._process(record, match, gross)
 
         # Details: 1 ADVANCE_EARNED for 300.00, 1 COMMISSION for 200.00
         adv_details = [d for d in self.fc.details if d["commission_type"] == forecast.TYPE_ADVANCE_EARNED]
@@ -127,7 +154,7 @@ class TestAdvanceRecovery(unittest.TestCase):
         match = self._sample_single_split_match(percent=100)
         gross = Decimal("500.00")
 
-        self.fc.apply_commission(record, "event-1", match, gross, forecast.TYPE_COMMISSION)
+        self._process(record, match, gross)
 
         adv_details = [d for d in self.fc.details if d["commission_type"] == forecast.TYPE_ADVANCE_EARNED]
         comm_details = [d for d in self.fc.details if d["commission_type"] == forecast.TYPE_COMMISSION]
@@ -156,7 +183,7 @@ class TestAdvanceRecovery(unittest.TestCase):
         match = self._sample_single_split_match(percent=100)
         gross = Decimal("500.00")
 
-        self.fc.apply_commission(record, "event-1", match, gross, forecast.TYPE_COMMISSION)
+        self._process(record, match, gross)
 
         adv_details = [d for d in self.fc.details if d["commission_type"] == forecast.TYPE_ADVANCE_EARNED]
         comm_details = [d for d in self.fc.details if d["commission_type"] == forecast.TYPE_COMMISSION]
@@ -177,7 +204,7 @@ class TestAdvanceRecovery(unittest.TestCase):
         match = self._sample_single_split_match(percent=100)
         gross = Decimal("500.00")
 
-        self.fc.apply_commission(record, "event-1", match, gross, forecast.TYPE_COMMISSION)
+        self._process(record, match, gross)
 
         adv_details = [d for d in self.fc.details if d["commission_type"] == forecast.TYPE_ADVANCE_EARNED]
         comm_details = [d for d in self.fc.details if d["commission_type"] == forecast.TYPE_COMMISSION]
@@ -198,7 +225,7 @@ class TestAdvanceRecovery(unittest.TestCase):
         match = self._sample_single_split_match(percent=100)
         gross = Decimal("0.00")
 
-        self.fc.apply_commission(record, "event-1", match, gross, forecast.TYPE_COMMISSION)
+        self._process(record, match, gross)
 
         adv_details = [d for d in self.fc.details if d["commission_type"] == forecast.TYPE_ADVANCE_EARNED]
         self.assertEqual(len(adv_details), 0)
@@ -210,11 +237,11 @@ class TestAdvanceRecovery(unittest.TestCase):
     # 6. Ledger/detail consistency: Verify recovery amount, classification, signs, and credits.
     def test_ledger_detail_consistency(self):
         self._seed_advance(amount=Decimal("400.00"))
-        record = self._sample_record(policy_advance_recovered_amount=Decimal("0.00"))
+        record = self._sample_record()
         match = self._sample_single_split_match(percent=100)
         gross = Decimal("250.00")
 
-        self.fc.apply_commission(record, "event-1", match, gross, forecast.TYPE_COMMISSION)
+        self._process(record, match, gross)
 
         # Check detail: positive amount, status paid, commission_type ADVANCE_EARNED
         adv_detail = [d for d in self.fc.details if d["commission_type"] == forecast.TYPE_ADVANCE_EARNED][0]
@@ -235,8 +262,8 @@ class TestAdvanceRecovery(unittest.TestCase):
         self.assertTrue(acct_ledger["credit"])
         self.assertEqual(acct_ledger["transaction_entity_uuid"], adv_detail["uuid"])
 
-        # Check record recovered amount update
-        self.assertEqual(record["policy_advance_recovered_amount"], Decimal("250.00"))
+        # Check policy_advances.recovered_amount update
+        self.assertEqual(self.fc.policy_advances["pol-1"][0]["recovered_amount"], Decimal("250.00"))
 
     # 7. Regression: Ordinary commission persistence and multi-tier allocation unchanged when no advance.
     def test_regression_multi_recipient_without_advance(self):
@@ -251,7 +278,7 @@ class TestAdvanceRecovery(unittest.TestCase):
         }
         gross = Decimal("1000.00")
 
-        self.fc.apply_commission(record, "event-1", match, gross, forecast.TYPE_COMMISSION)
+        self._process(record, match, gross)
 
         self.assertEqual(len(self.fc.advance_ledgers), 0)
         self.assertEqual(len(self.fc.details), 2)
@@ -278,7 +305,7 @@ class TestAdvanceRecovery(unittest.TestCase):
         }
         gross = Decimal("1000.00")
 
-        self.fc.apply_commission(record, "event-1", match, gross, forecast.TYPE_COMMISSION)
+        self._process(record, match, gross)
 
         # Agent 1: 200.00 recovered (ADVANCE_EARNED), 400.00 COMMISSION
         a1_adv = [d for d in self.fc.details if d["entity_uuid"] == "agent-1" and d["commission_type"] == forecast.TYPE_ADVANCE_EARNED]
@@ -308,13 +335,13 @@ class TestAdvanceRecovery(unittest.TestCase):
 
         # First persist recovery entry
         line = {"user_uuid": "agent-1", "entity": "agent", "role": "Agent", "amount": Decimal("200.00")}
-        self.fc.persist_recovery_entry(record, "comm-1", line, Decimal("200.00"))
+        self.fc.persist_recovery_entry(record, "comm-1", line, Decimal("200.00"), self.fc.policy_advances["pol-1"][0])
 
         # Now has_recovery_ledger should be True
         self.assertTrue(self.fc.has_recovery_ledger(100, "pol-1", "agent-1", "rec-1"))
 
         # Calling persist_recovery_entry again for the same statement record should not duplicate ledger
-        self.fc.persist_recovery_entry(record, "comm-1", line, Decimal("200.00"))
+        self.fc.persist_recovery_entry(record, "comm-1", line, Decimal("200.00"), self.fc.policy_advances["pol-1"][0])
         adv_ledgers_rec = [l for l in self.fc.advance_ledgers if l["amount"] < 0]
         self.assertEqual(len(adv_ledgers_rec), 1)
 
@@ -344,7 +371,7 @@ class TestAdvanceRecovery(unittest.TestCase):
         }
         gross = Decimal("1000.00")
 
-        self.fc.apply_commission(record, "event-1", match, gross, forecast.TYPE_COMMISSION)
+        self._process(record, match, gross)
 
         sl_details = [
             d
