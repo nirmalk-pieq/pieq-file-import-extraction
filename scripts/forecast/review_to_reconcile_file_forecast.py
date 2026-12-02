@@ -246,7 +246,7 @@ def calendar_day(value):
 
 
 def policy_month_index(paid, effective):
-    """1-based policy month, same as file processing (2026.11.03.01).
+    """1-based policy month, same as file processing main.
 
     Effective calendar month is month 1. February paid-to on a January effective date is month 2.
     """
@@ -423,6 +423,20 @@ def is_subagent_entity(entity):
 
 def is_subagent_role_name(name):
     return str(name or "").strip().lower() in ("sub agent", "sub-agent", "subagent")
+
+
+def is_sales_leader_role(role):
+    return str(role or "").strip().lower() == ROLE_SALES_LEADER.lower()
+
+
+def is_advance_eligible_agent_role(role):
+    """ARF give/recover uses Agent or Sub Agent only — never Sales Leader (comm-processing main)."""
+    normalized = str(role or "").strip()
+    if not normalized:
+        return True
+    if is_sales_leader_role(normalized):
+        return False
+    return normalized.lower() == ROLE_AGENT.lower() or is_subagent_role_name(normalized)
 
 
 def hierarchy_user_full_name(user):
@@ -1125,6 +1139,7 @@ SELECT DISTINCT ON (csr.id)
     pa.entity_type AS policy_advance_entity_type, pa.entity_uuid::text AS policy_advance_entity_uuid,
     pa.status AS policy_advance_status, pa.advance_amount AS policy_advance_amount,
     pa.recovered_amount AS policy_advance_recovered_amount,
+    pa.no_of_months AS policy_advance_no_of_months,
     (pa.uuid IS NOT NULL) AS has_policy_advance,
     csr.transaction_type,
     prod_fmv.commission_processing_type AS commission_processing_type,
@@ -1156,7 +1171,26 @@ FROM commission_statement_records csr
 JOIN commission_statements cs ON cs.uuid = csr.file_uuid AND cs.agency_id = csr.agency_id
 LEFT JOIN policies p
   ON p.agency_id = csr.agency_id AND p.number = csr.policy_number AND p.carrier_id = cs.carrier_uuid
-LEFT JOIN policy_advances pa ON pa.agency_id = p.agency_id AND pa.policy_uuid = p.uuid
+LEFT JOIN LATERAL (
+    SELECT
+        pa2.uuid,
+        pa2.initiated_by,
+        pa2.process_advance,
+        pa2.process_commission,
+        pa2.entity_type,
+        pa2.entity_uuid,
+        pa2.status,
+        pa2.advance_amount,
+        pa2.recovered_amount,
+        pa2.no_of_months
+    FROM policy_advances pa2
+    WHERE pa2.agency_id = p.agency_id
+      AND pa2.policy_uuid = p.uuid
+    ORDER BY
+        pa2.process_advance DESC NULLS LAST,
+        CASE WHEN pa2.entity_type = 'subagent' THEN 0 ELSE 1 END
+    LIMIT 1
+) pa ON true
 LEFT JOIN users u_carrier ON u_carrier.uuid = p.carrier_agent_user_id
 LEFT JOIN contacts contacts_carrier
   ON contacts_carrier.relationship_id = u_carrier.uuid AND contacts_carrier.agency_id = csr.agency_id
@@ -1182,7 +1216,7 @@ WHERE csr.file_uuid = %s::uuid
 ORDER BY csr.id, csr.row_order
 """
 
-# 1-based policy month (effective calendar month = 1). Same formula as file processing 2026.11.03.01.
+# 1-based policy month (effective calendar month = 1). Same formula as file processing main.
 POLICY_MONTH_EXPR = """(
     (EXTRACT(YEAR FROM %s::date) - EXTRACT(YEAR FROM %s::date)) * 12
     + (EXTRACT(MONTH FROM %s::date) - EXTRACT(MONTH FROM %s::date))
@@ -1190,9 +1224,11 @@ POLICY_MONTH_EXPR = """(
 )"""
 
 # Slab match window: cover calculated month m, plus lookback (m-1) and lookahead (m+1) at slab boundaries.
+# is_exact_month marks slabs that cover m; neighbour slabs are lookback/lookahead only.
 MATCH_SQL = """
 SELECT pc.uuid::text AS uuid, pc.fee_amount, pc.payout_method, pc.premium_amount,
-       pc.commission_type_text, pc.commission_split, pc.month_from, pc.month_to
+       pc.commission_type_text, pc.commission_split, pc.month_from, pc.month_to,
+       (calc.m >= pc.month_from AND (pc.month_to IS NULL OR calc.m <= pc.month_to)) AS is_exact_month
 FROM (
     SELECT %s::bigint AS agency_id, %s::uuid AS policy_uuid, %s::date AS paid_p, %s::date AS effective_p
 ) params
@@ -1222,6 +1258,8 @@ POLICY_MONTH_SQL = f"""
 SELECT {POLICY_MONTH_EXPR}::int AS policy_month
 """
 
+# Params: agency, product, agency, agent, agency, agent, effective, effective,
+#         agency, agent, effective, effective
 ADVANCE_ELIGIBILITY_SQL = """
 SELECT
     EXISTS (
@@ -1236,7 +1274,45 @@ SELECT
         WHERE a.agency_id = %s
           AND a.user_uuid = %s::uuid
           AND COALESCE(a.eligible_for_carrier_advance, false)
-    ) AS agent_eligible
+    ) AS agent_eligible,
+    (
+        SELECT ol.entity
+        FROM agent_level_history alh
+        JOIN organization_levels ol
+          ON ol.uuid = alh.level_uuid
+         AND ol.agency_id = alh.agency_id
+        WHERE alh.agency_id = %s
+          AND alh.user_uuid = %s::uuid
+          AND %s::date IS NOT NULL
+          AND %s::date BETWEEN alh.effective_from AND alh.effective_to
+    ) AS level_entity,
+    EXISTS (
+        SELECT 1
+        FROM reporting_manager_history rmh
+        JOIN agents ma
+          ON ma.agency_id = rmh.agency_id
+         AND ma.user_uuid = rmh.manager_uuid
+        WHERE rmh.agency_id = %s
+          AND rmh.user_uuid = %s::uuid
+          AND %s::date IS NOT NULL
+          AND %s::date BETWEEN rmh.effective_from AND rmh.effective_to
+          AND COALESCE(ma.eligible_for_carrier_advance, false)
+    ) AS reporting_manager_eligible
+"""
+
+REPORTING_MANAGER_ADVANCE_SQL = """
+SELECT rmh.manager_uuid::text AS manager_uuid,
+       COALESCE(ma.eligible_for_carrier_advance, false) AS manager_eligible
+FROM reporting_manager_history rmh
+JOIN agents ma
+  ON ma.agency_id = rmh.agency_id
+ AND ma.user_uuid = rmh.manager_uuid
+WHERE rmh.agency_id = %s
+  AND rmh.user_uuid = %s::uuid
+  AND %s::date IS NOT NULL
+  AND %s::date BETWEEN rmh.effective_from AND rmh.effective_to
+ORDER BY rmh.effective_from DESC
+LIMIT 1
 """
 
 ADVANCE_EXCEPTION_CODE = "ADVANCE_EXCEPTION"
@@ -1469,6 +1545,7 @@ MATCH_ROW_FIELDS = (
     "commission_split",
     "month_from",
     "month_to",
+    "is_exact_month",
 )
 ALL_SLAB_FIELDS = (
     "month_from",
@@ -1790,12 +1867,13 @@ def amounts_match(expected, target, payout, tolerance):
     return expected == target
 
 
-def match_amount(matches, target, premium, members):
+def match_amount_candidates(candidates, target, premium, members):
+    """Exact amount first, then ±$1 percent tolerance — same as PolicyCommissionAmountMatcher."""
     member_count = Decimal(effective_members(members))
 
     def collect(tolerance):
         found = []
-        for match in matches:
+        for match in candidates:
             per_member = per_member_amount(match, premium)
             if per_member is None:
                 continue
@@ -1810,6 +1888,20 @@ def match_amount(matches, target, premium, members):
     rounded = collect(True)
     if rounded:
         return len(rounded), rounded[0]
+    return 0, None
+
+
+def match_amount(matches, target, premium, members):
+    """Prefer exact-month slabs, then neighbour lookback/lookahead (fileprocessing main / IK-1666)."""
+    exact_month = [match for match in matches if match.get("is_exact_month", True)]
+    neighbour = [match for match in matches if not match.get("is_exact_month", True)]
+
+    if exact_month:
+        count, chosen = match_amount_candidates(exact_month, target, premium, members)
+        if count > 0:
+            return count, chosen
+    if neighbour:
+        return match_amount_candidates(neighbour, target, premium, members)
     return 0, None
 
 
@@ -2212,8 +2304,11 @@ class Forecast:
         for row in self.local_commissions:
             if row.get("policy_uuid") != policy_uuid or row.get("month_from") is None:
                 continue
-            if slab_in_match_window(row, policy_month):
-                matches.append(row)
+            if not slab_in_match_window(row, policy_month):
+                continue
+            tagged = dict(row)
+            tagged["is_exact_month"] = slab_covers_policy_month(row, policy_month)
+            matches.append(tagged)
         return matches
 
     def local_slabs(self, policy_uuid):
@@ -2242,7 +2337,12 @@ class Forecast:
             policy_month = sql_policy_month(paid_day, effective_day)
             covered = [row for row in rows if slab_in_match_window(row, policy_month)]
             covered.sort(key=lambda row: (*all_slabs_sort_key(row), str(row.get("uuid") or "")))
-            return [copy.deepcopy(project_row(row, MATCH_ROW_FIELDS)) for row in covered]
+            projected = []
+            for row in covered:
+                item = copy.deepcopy(project_row(row, MATCH_ROW_FIELDS))
+                item["is_exact_month"] = slab_covers_policy_month(row, policy_month)
+                projected.append(item)
+            return projected
         if sql == ALL_SLABS_SQL:
             covered = [row for row in rows if row.get("month_from") is not None]
             covered.sort(key=all_slabs_sort_key)
@@ -3177,7 +3277,11 @@ class Forecast:
         return month_matches
 
     def advance_exception_applies(self, record):
-        """NB rows with a product advance setup and an eligible pay-to agent stop before commission matching."""
+        """NB advance exception — mirrors AdvanceValidator on fileprocessing main.
+
+        Product advance_setup + pay-to eligible_for_carrier_advance. When pay-to level is
+        subagent on the policy effective date, the reporting manager must also be eligible.
+        """
         if str(record.get("transaction_type") or "").strip().upper() != "NB":
             return False
         if record.get("has_policy_advance"):
@@ -3186,13 +3290,32 @@ class Forecast:
         agent_uuid = record.get("pay_to_agent_user_id")
         if not product_uuid or not agent_uuid:
             return False
+        effective = calendar_day(record.get("policy_effective_date"))
         rows = self.select(
             ADVANCE_ELIGIBILITY_SQL,
-            (record["agency_id"], product_uuid, record["agency_id"], agent_uuid),
+            (
+                record["agency_id"],
+                product_uuid,
+                record["agency_id"],
+                agent_uuid,
+                record["agency_id"],
+                agent_uuid,
+                effective,
+                effective,
+                record["agency_id"],
+                agent_uuid,
+                effective,
+                effective,
+            ),
         )
         if not rows:
             return False
-        return bool(rows[0].get("has_advance_setup")) and bool(rows[0].get("agent_eligible"))
+        row = rows[0]
+        if not bool(row.get("has_advance_setup")) or not bool(row.get("agent_eligible")):
+            return False
+        if is_subagent_entity(row.get("level_entity")):
+            return bool(row.get("reporting_manager_eligible"))
+        return True
 
     def match_commission(self, record, target):
         if self.advance_exception_applies(record):
@@ -3311,6 +3434,52 @@ class Forecast:
                 chargeback_validated,
             )
 
+    def resolve_reporting_manager_advance(self, record, agent_uuid):
+        """Return (manager_uuid, eligible) for sub-agent ARF dual posting (comm-processing main)."""
+        effective = calendar_day(record.get("policy_effective_date"))
+        if not agent_uuid or effective is None:
+            return None, False
+        rows = self.select(
+            REPORTING_MANAGER_ADVANCE_SQL,
+            (record["agency_id"], agent_uuid, effective, effective),
+        )
+        if not rows:
+            return None, False
+        return rows[0].get("manager_uuid"), bool(rows[0].get("manager_eligible"))
+
+    def reporting_manager_monthly_advance(self, match, premium, manager_weight):
+        """Monthly RM ARF dollars from Agent-role weight — never treat weight as literal dollars."""
+        weight = money(manager_weight)
+        if weight is None or weight <= 0:
+            return None
+        payout = match.get("payout_method")
+        fee = money(match.get("fee_amount"))
+        if payout == PAYOUT_FIXED:
+            pool = fee if fee and fee > 0 else None
+        elif payout == PAYOUT_PERCENT:
+            if premium is None or fee is None:
+                pool = None
+            else:
+                pool = (premium * fee / Decimal("100")).quantize(MONEY, rounding=ROUND_HALF_UP)
+        else:
+            pool = None
+        if pool is None:
+            return None
+        return (pool * weight / Decimal("100")).quantize(MONEY, rounding=ROUND_HALF_UP)
+
+    def find_agent_role_split_line(self, lines, agent_uuid):
+        """Agent-role split only — never Sales Leader / Sub Agent for the same UUID."""
+        agent_key = canon_id(agent_uuid)
+        for line in lines:
+            if canon_id(line.get("user_uuid")) != agent_key:
+                continue
+            if str(line.get("role") or "").strip().lower() != ROLE_AGENT.lower():
+                continue
+            if str(line.get("entity") or "").strip().lower() == ENTITY_AGENCY:
+                continue
+            return line
+        return None
+
     def apply_advance(self, record, event_uuid, amount):
         entity_type = str(record.get("policy_advance_entity_type") or ENTITY_AGENT).strip().lower()
         entity_uuid = record.get("policy_advance_entity_uuid") or record.get("pay_to_agent_user_id")
@@ -3323,15 +3492,70 @@ class Forecast:
                 record,
                 commission_uuid,
                 TYPE_AGENCY_CREDIT,
-                {"entity": ENTITY_AGENCY, "user_uuid": entity_uuid, "role": "Agency", "amount": amount},
+                {"entity": ENTITY_AGENCY, "user_uuid": entity_uuid, "role": ROLE_AGENCY, "amount": amount},
             )
             return
-        commission_uuid = self.add_commission(record, event_uuid, TYPE_ARF, amount)
+
+        is_subagent = is_subagent_entity(entity_type)
+        match = record.get("matched_commission")
+        lines = split_lines(match.get("commission_split")) if match else []
+        pay_to_line = None
+        for line in lines:
+            if canon_id(line.get("user_uuid")) == canon_id(entity_uuid):
+                if is_advance_eligible_agent_role(line.get("role")):
+                    pay_to_line = line
+                    break
+        if pay_to_line is None and lines:
+            for line in lines:
+                if canon_id(line.get("user_uuid")) == canon_id(entity_uuid):
+                    pay_to_line = line
+                    break
+        if pay_to_line and is_subagent_entity(pay_to_line.get("entity")):
+            is_subagent = True
+
+        reporting_manager_uuid = None
+        reporting_manager_advance = Decimal("0.00")
+        if is_subagent:
+            manager_uuid, manager_eligible = self.resolve_reporting_manager_advance(record, entity_uuid)
+            if not manager_uuid or not manager_eligible:
+                self.add_exception(
+                    record,
+                    "ADVANCE",
+                    "Sub-agent advance skipped: reporting manager missing or not eligible for carrier advance",
+                )
+                return
+            reporting_manager_uuid = manager_uuid
+            manager_line = self.find_agent_role_split_line(lines, manager_uuid)
+            months = record.get("policy_advance_no_of_months")
+            try:
+                months = int(months) if months is not None else 0
+            except (TypeError, ValueError):
+                months = 0
+            if manager_line is not None and months > 0:
+                monthly = self.reporting_manager_monthly_advance(
+                    match or {},
+                    record.get("premium_amount"),
+                    manager_line.get("commission_value"),
+                )
+                if monthly is not None and monthly > 0:
+                    reporting_manager_advance = (monthly * Decimal(months)).quantize(
+                        MONEY, rounding=ROUND_HALF_UP
+                    )
+
+        posted_entity = ENTITY_SUBAGENT if is_subagent else ENTITY_AGENT
+        posted_role = (pay_to_line or {}).get("role") or (ROLE_SUB_AGENT if is_subagent else ROLE_AGENT)
+        header_amount = amount + reporting_manager_advance
+        commission_uuid = self.add_commission(record, event_uuid, TYPE_ARF, header_amount)
         self.persist_entry(
             record,
             commission_uuid,
             TYPE_ARF,
-            {"entity": ENTITY_AGENT, "user_uuid": entity_uuid, "role": "Agent", "amount": amount},
+            {
+                "entity": posted_entity,
+                "user_uuid": entity_uuid,
+                "role": posted_role,
+                "amount": amount,
+            },
             ledger=False,
         )
         self.advance_ledgers.append(
@@ -3343,8 +3567,33 @@ class Forecast:
                 "agent_uuid": entity_uuid,
                 "amount": amount,
                 "transaction_id": self.next_tx("ADV"),
+                "policy_advance_uuid": record.get("policy_advance_uuid"),
             }
         )
+        if reporting_manager_uuid and reporting_manager_advance > 0:
+            self.persist_entry(
+                record,
+                commission_uuid,
+                TYPE_ARF,
+                {
+                    "entity": ENTITY_AGENT,
+                    "user_uuid": reporting_manager_uuid,
+                    "role": ROLE_AGENT,
+                    "amount": reporting_manager_advance,
+                },
+                ledger=False,
+            )
+            self.advance_ledgers.append(
+                {
+                    "uuid": new_id(),
+                    "agency_id": record["agency_id"],
+                    "policy_uuid": record.get("forecast_policy_uuid"),
+                    "entity_uuid": reporting_manager_uuid,
+                    "agent_uuid": reporting_manager_uuid,
+                    "amount": reporting_manager_advance,
+                    "transaction_id": self.next_tx("ADV"),
+                }
+            )
 
     def get_agent_advance_outstanding(self, agency_id, policy_uuid, agent_uuid):
         if not agency_id or not policy_uuid or not agent_uuid:
@@ -3624,10 +3873,12 @@ class Forecast:
             policy_uuid = record.get("forecast_policy_uuid") or record.get("policy_uuid")
             split_amount = money(line.get("amount")) or Decimal("0.00")
             outstanding = Decimal("0.00")
-            if split_amount > Decimal("0.00") and agent_uuid and policy_uuid:
+            # Sales Leader never feeds ARF recovery — posts as normal COMMISSION (comm-processing main).
+            may_recover = is_advance_eligible_agent_role(line.get("role"))
+            if may_recover and split_amount > Decimal("0.00") and agent_uuid and policy_uuid:
                 outstanding = self.get_agent_advance_outstanding(record["agency_id"], policy_uuid, agent_uuid)
 
-            if outstanding > Decimal("0.00"):
+            if may_recover and outstanding > Decimal("0.00"):
                 recovery_amount, commission_amount = self.calculate_agent_recovery_split(outstanding, split_amount)
                 if recovery_amount > Decimal("0.00"):
                     self.persist_recovery_entry(record, commission_uuid, line, recovery_amount)
