@@ -103,6 +103,7 @@ class TestMatchSqlShape(unittest.TestCase):
         self.assertIn("calc.m - 1", MATCH_SQL)
         self.assertIn("calc.m + 1", MATCH_SQL)
         self.assertIn("paid_p >= params.effective_p", MATCH_SQL)
+        self.assertIn("is_exact_month", MATCH_SQL)
         self.assertEqual(MATCH_SQL.count("%s"), 4)
 
 

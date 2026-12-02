@@ -318,6 +318,63 @@ class TestAdvanceRecovery(unittest.TestCase):
         adv_ledgers_rec = [l for l in self.fc.advance_ledgers if l["amount"] < 0]
         self.assertEqual(len(adv_ledgers_rec), 1)
 
+    # 10. Sales Leader never feeds ARF recovery (comm-processing main / IK-1660).
+    def test_sales_leader_line_skips_advance_recovery(self):
+        self._seed_advance(agent_uuid="agent-1", amount=Decimal("300.00"))
+        record = self._sample_record()
+        match = {
+            "payout_method": forecast.PAYOUT_PERCENT,
+            "fee_amount": Decimal("100.00"),
+            "commission_split": json.dumps([
+                {
+                    "user_uuid": "agent-1",
+                    "order": 1,
+                    "entity": "agent",
+                    "role": "Sales Leader",
+                    "commission_value": 40,
+                },
+                {
+                    "user_uuid": "agent-1",
+                    "order": 2,
+                    "entity": "agent",
+                    "role": "Agent",
+                    "commission_value": 60,
+                },
+            ]),
+        }
+        gross = Decimal("1000.00")
+
+        self.fc.apply_commission(record, "event-1", match, gross, forecast.TYPE_COMMISSION)
+
+        sl_details = [
+            d
+            for d in self.fc.details
+            if d["entity_uuid"] == "agent-1" and str(d.get("entity_role")).lower() == "sales leader"
+        ]
+        agent_adv = [
+            d
+            for d in self.fc.details
+            if d["entity_uuid"] == "agent-1"
+            and d["commission_type"] == forecast.TYPE_ADVANCE_EARNED
+            and str(d.get("entity_role")).lower() == "agent"
+        ]
+        agent_comm = [
+            d
+            for d in self.fc.details
+            if d["entity_uuid"] == "agent-1"
+            and d["commission_type"] == forecast.TYPE_COMMISSION
+            and str(d.get("entity_role")).lower() == "agent"
+        ]
+
+        self.assertEqual(len(sl_details), 1)
+        self.assertEqual(sl_details[0]["commission_type"], forecast.TYPE_COMMISSION)
+        self.assertEqual(sl_details[0]["amount"], Decimal("400.00"))
+        self.assertEqual(len(agent_adv), 1)
+        self.assertEqual(agent_adv[0]["amount"], Decimal("300.00"))
+        self.assertEqual(len(agent_comm), 1)
+        self.assertEqual(agent_comm[0]["amount"], Decimal("300.00"))
+
 
 if __name__ == "__main__":
     unittest.main()
+
