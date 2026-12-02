@@ -52,12 +52,12 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+POLICY_ACTIVE = 0
 STATUS_EXCLUDED = -1
 STATUS_FAILED = 0
 STATUS_MATCHED = 1
 FILE_STATUS_CLEARED = 0
 FILE_STATUS_WAITING = 1
-POLICY_ACTIVE = 0
 PAYOUT_FIXED = 1
 PAYOUT_PERCENT = 2
 PERCENT_TOLERANCE = Decimal("1.00")
@@ -76,15 +76,6 @@ TYPE_AGENCY_CREDIT = "AGENCY_CREDIT"
 TYPE_ADVANCE_EARNED = "ADVANCE_EARNED"
 TYPE_MMP = "MMP"
 DEBIT_TYPES = {"CHARGEBACK", "ADVANCE_RECOVERY", "AGENCY_DEBIT", "MMP"}
-POLICY_STATUS_LABELS = {
-    0: "Active",
-    1: "Pending",
-    2: "Cancelled",
-    3: "Expired",
-    4: "Suspended",
-    5: "In Force",
-    6: "Lapsed",
-}
 
 
 class ForecastError(RuntimeError):
@@ -848,7 +839,8 @@ normalize_agent_name = AgentNames.normalize
 agent_name_matches = AgentNames.matches
 
 
-def money(value):
+def exact_decimal(value):
+    """Parse an amount without rounding. Returns None when it is blank or not a number."""
     if value is None:
         return None
     text = str(value).strip()
@@ -859,10 +851,28 @@ def money(value):
         text = text[1:-1].strip()
     text = text.replace(",", "").replace("$", "").strip()
     try:
-        amount = Decimal(text).quantize(MONEY, rounding=ROUND_HALF_UP)
+        amount = Decimal(text)
     except InvalidOperation:
         return None
+    if not amount.is_finite():
+        return None
     return -amount if negative else amount
+
+
+def money(value):
+    amount = exact_decimal(value)
+    if amount is None:
+        return None
+    try:
+        return amount.quantize(MONEY, rounding=ROUND_HALF_UP)
+    except InvalidOperation:
+        return None
+
+
+def matching_premium(record):
+    """Unrounded statement premium. File processing matches on it; commission processing pays on 2 decimals."""
+    exact = exact_decimal(record.get("premium"))
+    return exact if exact is not None else record.get("premium_amount")
 
 
 def as_bool(value):
@@ -2149,12 +2159,6 @@ class Forecast:
             record["premium_amount"] = money(record.get("premium"))
             record["chargeback_amount"] = money(record.get("chargeback"))
             record["commission_percent_amount"] = money(record.get("commission_percent"))
-            if record.get("gross_commission") in (None, "") and record["gross"] is None:
-                percent = record["commission_percent_amount"]
-                premium = record["premium_amount"]
-                if percent is not None and premium is not None:
-                    record["gross"] = (premium * percent / Decimal(100)).quantize(MONEY, rounding=ROUND_HALF_UP)
-                    record["gross_from_commission_percent"] = True
             record["forecast_status"] = record.get("status")
             record["forecast_policy_uuid"] = record.get("policy_uuid") or record.get("stored_policy_uuid")
             record["forecast_policy_commission_uuid"] = record.get("policy_commission_uuid")
@@ -2911,6 +2915,39 @@ class Forecast:
         self.reattached_policies.add(policy_uuid)
         log_row(record, "result=commissions_reattached slabs=%s", len(rewritten))
 
+    def attach_missing_commissions(self, record):
+        """A policy with no policy_commission rows gets the product setup before matching.
+
+        Same as ValidationManager on fileprocessing main. attach_latest_commissions is not needed here.
+        """
+        policy_uuid = record.get("forecast_policy_uuid")
+        if not policy_uuid or self.commission_rows_for_reattach(record):
+            return
+        context = self.reattach_context(record) or {}
+        product_uuid = record.get("policy_product_uuid") or context.get("product_uuid")
+        pay_to = record.get("pay_to_agent_user_id")
+        effective = calendar_day(record.get("policy_effective_date"))
+        paid = calendar_day(record.get("paid_to_date"))
+        if not product_uuid or not pay_to or effective is None or paid is None:
+            log_row(record, "attach_skipped reason=missing_product_agent_or_date")
+            return
+        premium = record.get("premium_amount")
+        if premium is None:
+            premium = money(context.get("policy_premium_amount")) or Decimal("0.00")
+        try:
+            slabs = self.fetch_match_slabs(record, product_uuid, pay_to, effective, paid, premium)
+        except ForecastError as exc:
+            log_row(record, "attach_skipped reason=%s", exc)
+            return
+        if not slabs:
+            log_row(record, "attach_skipped reason=no_product_commission")
+            return
+        for slab in slabs:
+            slab["policy_uuid"] = policy_uuid
+        self.local_commissions.extend(slabs)
+        self.reattached_policies.add(policy_uuid)
+        log_row(record, "result=commissions_attached slabs=%s reason=policy_had_none", len(slabs))
+
     def reconcile_record(self, record):
         if not record.get("policy_number"):
             self.add_exception(record, "POLICY_MISMATCH", "Missing policy number")
@@ -2920,14 +2957,6 @@ class Forecast:
                 return
             if not str(record.get("transaction_type") or "").strip():
                 record["transaction_type"] = "NB"
-        status_id = record.get("policy_status_id")
-        if status_id is None:
-            self.add_exception(record, "POLICY_MISMATCH", "Policy found but not active (status_id=null, unknown)")
-            return
-        if int(status_id) != POLICY_ACTIVE:
-            label = POLICY_STATUS_LABELS.get(int(status_id), str(status_id))
-            self.add_exception(record, "POLICY_MISMATCH", f"Policy found but not active ({label})")
-            return
         if self.check_agent_mismatch(record):
             self.add_exception(record, AGENT_MISMATCH_CODE, AGENT_MISMATCH_ID_NAME_MESSAGE)
             return
@@ -2957,25 +2986,17 @@ class Forecast:
                 log_row(record, "result=matched reason=already_validated")
             return
         if not self.gross_has_value(gross):
-            if self.chargeback_has_value(record.get("chargeback_amount")):
-                if self.settle_chargeback(record):
-                    record["forecast_status"] = STATUS_MATCHED
-                    log_row(record, "result=matched reason=chargeback")
-                return
-            if gross is None:
-                self.add_exception(
+            # File processing skips commission validation when gross is blank or zero.
+            has_chargeback = self.chargeback_has_value(record.get("chargeback_amount"))
+            if self.settle_chargeback(record):
+                record["forecast_status"] = STATUS_MATCHED
+                log_row(
                     record,
-                    "MISSING_GROSS",
-                    "Gross commission is missing, and it cannot be calculated because premium or commission_percent is missing.",
+                    "result=matched reason=%s",
+                    "chargeback" if has_chargeback else "no_gross_commission",
                 )
-                return
-        if record.get("gross_from_commission_percent"):
-            log_row(
-                record,
-                "gross_calculated_from_commission_percent percent=%s",
-                record.get("commission_percent"),
-            )
-        self.match_commission(record, gross.copy_abs() if gross is not None and gross < 0 else gross)
+            return
+        self.match_commission(record, gross)
         if record.get("forecast_status") == STATUS_MATCHED:
             self.settle_chargeback(record)
 
@@ -3026,7 +3047,7 @@ class Forecast:
         return "CHARGEBACK_RECOVERY"
 
     def period_matches(self, record):
-        paid = record.get("paid_to_date") or record.get("policy_effective_date")
+        paid = record.get("paid_to_date")
         effective = record.get("policy_effective_date")
         if paid is None or effective is None or not record.get("forecast_policy_uuid"):
             return []
@@ -3052,12 +3073,12 @@ class Forecast:
         amount = self.chargeback_match_amount(record)
         if amount is None:
             return False
-        paid = record.get("paid_to_date") or record.get("policy_effective_date")
+        paid = record.get("paid_to_date")
         effective = record.get("policy_effective_date")
         if paid is None or effective is None:
             return False
         matches = self.period_matches(record)
-        count, chosen = match_amount(matches, amount, record.get("premium_amount"), record.get("total_members"))
+        count, chosen = match_amount(matches, amount, matching_premium(record), record.get("total_members"))
         if count != 1 or chosen is None:
             return False
         record["chargeback_uuid"] = chosen["uuid"]
@@ -3118,7 +3139,7 @@ class Forecast:
             )
             return True
         if len(candidates) > 1:
-            existing = describe_existing_commissions(candidates, record.get("premium_amount"), record.get("total_members"))
+            existing = describe_existing_commissions(candidates, matching_premium(record), record.get("total_members"))
             self.add_exception(
                 record,
                 "MULTIPLE_COMMISSIONS",
@@ -3230,9 +3251,9 @@ class Forecast:
         return str(record.get("policy_advance_initiated_by") or "").strip().lower() == "agency"
 
     def explain_commission_mismatch(self, record, target):
-        paid = record.get("paid_to_date") or record.get("policy_effective_date")
+        paid = record.get("paid_to_date")
         effective = record.get("policy_effective_date")
-        premium = record.get("premium_amount")
+        premium = matching_premium(record)
         members = record.get("total_members")
         if target is None:
             self.add_exception(record, "COMMISSION_MISMATCH", "Gross commission amount is missing, so no commission record can be matched.")
@@ -3321,13 +3342,14 @@ class Forecast:
         if self.advance_exception_applies(record):
             self.add_exception(record, ADVANCE_EXCEPTION_CODE, ADVANCE_EXCEPTION_MESSAGE)
             return
-        paid = record.get("paid_to_date") or record.get("policy_effective_date")
+        paid = record.get("paid_to_date")
         effective = record.get("policy_effective_date")
         if paid is None or effective is None or not record.get("forecast_policy_uuid"):
             self.explain_commission_mismatch(record, target)
             return
         paid_day = paid.date() if isinstance(paid, datetime) else paid
         effective_day = effective.date() if isinstance(effective, datetime) else effective
+        self.attach_missing_commissions(record)
         if is_fmv_product(record):
             self.match_fmv_commission(record, target, effective_day)
             return
@@ -3338,14 +3360,14 @@ class Forecast:
         )
         policy_month = sql_policy_month(paid_day, effective_day)
         matches = self.local_month_matches(record.get("forecast_policy_uuid"), policy_month) + matches
-        count, chosen = match_amount(matches, target, record["premium_amount"], record.get("total_members"))
+        count, chosen = match_amount(matches, target, matching_premium(record), record.get("total_members"))
         if count == 0:
             if self.try_historical_auto_reconcile(record, matches, target):
                 return
             self.explain_commission_mismatch(record, target)
             return
         if count > 1:
-            existing = describe_existing_commissions(matches, record["premium_amount"], record.get("total_members"))
+            existing = describe_existing_commissions(matches, matching_premium(record), record.get("total_members"))
             self.add_exception(
                 record,
                 "MULTIPLE_COMMISSIONS",
